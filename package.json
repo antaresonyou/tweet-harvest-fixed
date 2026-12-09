@@ -1,0 +1,17 @@
+{
+  "name": "tweet-harvest-fixed",
+  "version": "1.0.0",
+  "description": "Fixed Playwright-based X/Twitter search harvester replacing broken search-advanced flow in tweet-harvest@2.6.1",
+  "main": "tweet_harvest_fixed.js",
+  "scripts": {
+    "harvest": "node tweet_harvest_fixed.js",
+    "batch": "node tweet_harvest_batch.js"
+  },
+  "dependencies": {
+    "papaparse": "^5.4.1",
+    "playwright": "^1.49.0",
+    "playwright-extra": "^4.3.6",
+    "puppeteer-extra-plugin-stealth": "^2.11.2"
+  },
+  "license": "MIT"
+}
