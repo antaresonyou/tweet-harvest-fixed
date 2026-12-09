@@ -9,6 +9,15 @@ Lightweight Playwright-based replacement for the broken `/search-advanced` flow 
 - Stops cleanly if X redirects to login or shows an anti-bot/CAPTCHA challenge.
 - Includes `tweet_harvest_batch.js` for resilient multi-keyword crawling with checkpointing, retry nudges, and HTTP 429 cooldowns.
 
+## Extracted Metadata (46 Columns per Tweet)
+All fields are parsed directly from X's `SearchTimeline` GraphQL payload with zero extra requests:
+- **Core:** `id`, `tweet_url`, `created_at`, `lang`, `full_text` (incl. long `note_tweet`)
+- **Engagement:** `reply_count`, `retweet_count`, `favorite_count`, `quote_count`, `bookmark_count`, `view_count`
+- **Threads:** `conversation_id`, `in_reply_to_status_id`, `in_reply_to_user_id`, `in_reply_to_screen_name`, `quoted_status_id`, `is_quote_status`, `is_retweet`
+- **Entities & Media:** `hashtags`, `mentions`, `urls`, `media_types`, `media_urls`
+- **Geotag / Place:** `place_id`, `place_name`, `place_full_name`, `place_type`, `place_country`, `place_bounding_box`, `geo_coordinates`
+- **Author Profile:** `user_id`, `username`, `user_name`, `user_description` (bio), `user_location`, `user_created_at`, `user_followers_count`, `user_following_count`, `user_statuses_count`, `user_listed_count`, `user_favourites_count`, `user_media_count`, `user_verified`, `user_verified_type`, `user_default_profile`, `user_profile_image_url`
+
 ## Setup
 ```bash
 npm install

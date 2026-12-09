@@ -37,25 +37,62 @@ function extractTweetsFromGraphQL(json) {
       const uleg = ures?.legacy || {};
       const ucore = ures?.core || {};
       if (!legacy || !legacy.id_str) continue;
+      const username = ucore.screen_name || uleg.screen_name || "";
+      const entities = legacy?.entities || {};
+      const media = legacy?.extended_entities?.media || entities?.media || [];
+      const place = legacy?.place || {};
       out.push({
         id: legacy.id_str,
+        tweet_url: username ? `https://x.com/${username}/status/${legacy.id_str}` : "",
         created_at: legacy.created_at || "",
         lang: legacy.lang || "",
         full_text: res?.note_tweet?.note_tweet_results?.result?.text || legacy.full_text || "",
-        username: ucore.screen_name || uleg.screen_name || "",
+        // Engagement
+        reply_count: legacy.reply_count ?? 0,
+        retweet_count: legacy.retweet_count ?? 0,
+        favorite_count: legacy.favorite_count ?? 0,
+        quote_count: legacy.quote_count ?? 0,
+        bookmark_count: legacy.bookmark_count ?? 0,
+        view_count: res?.views?.count ?? "",
+        // Thread / Conversation
+        conversation_id: legacy.conversation_id_str || "",
+        in_reply_to_status_id: legacy.in_reply_to_status_id_str || "",
+        in_reply_to_user_id: legacy.in_reply_to_user_id_str || "",
+        in_reply_to_screen_name: legacy.in_reply_to_screen_name || "",
+        quoted_status_id: legacy.quoted_status_id_str || "",
+        is_quote_status: Boolean(legacy.is_quote_status),
+        is_retweet: Boolean(legacy.retweeted_status_result),
+        // Entities & Media
+        hashtags: (entities.hashtags || []).map((h) => h.text).join("|"),
+        mentions: (entities.user_mentions || []).map((m) => m.screen_name).join("|"),
+        urls: (entities.urls || []).map((u) => u.expanded_url || u.url).join("|"),
+        media_types: media.map((m) => m.type).join("|"),
+        media_urls: media.map((m) => m.media_url_https).filter(Boolean).join("|"),
+        // Geotag / Place
+        place_id: place.id || "",
+        place_name: place.name || "",
+        place_full_name: place.full_name || "",
+        place_type: place.place_type || "",
+        place_country: place.country_code || "",
+        place_bounding_box: place?.bounding_box?.coordinates ? JSON.stringify(place.bounding_box.coordinates) : "",
+        geo_coordinates: legacy?.coordinates?.coordinates ? JSON.stringify(legacy.coordinates.coordinates) : "",
+        // Author / Account metadata
+        user_id: ures?.rest_id || legacy.user_id_str || "",
+        username,
         user_name: ucore.name || uleg.name || "",
         user_description: uleg.description || "",
         user_location: uleg.location || "",
+        user_created_at: ucore.created_at || uleg.created_at || "",
         user_followers_count: uleg.followers_count ?? "",
-        place_full_name: legacy?.place?.full_name || "",
-        place_country: legacy?.place?.country_code || "",
-        reply_count: legacy.reply_count ?? 0,
-        quote_count: legacy.quote_count ?? 0,
-        retweet_count: legacy.retweet_count ?? 0,
-        favorite_count: legacy.favorite_count ?? 0,
-        in_reply_to_status_id: legacy.in_reply_to_status_id_str || "",
-        quoted_status_id: legacy.quoted_status_id_str || "",
-        conversation_id: legacy.conversation_id_str || "",
+        user_following_count: uleg.friends_count ?? "",
+        user_statuses_count: uleg.statuses_count ?? "",
+        user_listed_count: uleg.listed_count ?? "",
+        user_favourites_count: uleg.favourites_count ?? "",
+        user_media_count: uleg.media_count ?? "",
+        user_verified: Boolean(ures?.is_blue_verified || uleg.verified),
+        user_verified_type: uleg.verified_type || (ures?.is_blue_verified ? "Blue" : ""),
+        user_default_profile: uleg.default_profile ?? "",
+        user_profile_image_url: ures?.avatar?.image_url || uleg.profile_image_url_https || "",
       });
     }
   }
