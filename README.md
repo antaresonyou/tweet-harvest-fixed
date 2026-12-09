@@ -1,13 +1,17 @@
 # tweet-harvest-fixed
 
-Lightweight Playwright-based replacement for the broken `/search-advanced` flow in `tweet-harvest@2.6.1`.
+Lightweight Playwright-based replacement for the broken `/search-advanced` flow in `tweet-harvest@2.6.1`, with resilient endless scrolling, automatic HTTP 429 cooldowns, and `until:YYYY-MM-DD` date-hopping.
 
 ## What This Fixes
 - Sets `auth_token` (and optional `ct0`) cookies directly on `.x.com`.
 - Navigates straight to `https://x.com/search?q=...&src=typed_query&f=live` (skipping the broken `/search-advanced` modal).
-- Intercepts `SearchTimeline` GraphQL responses directly to extract full tweet text (`note_tweet` supported), engagement counts, and user profile metadata (`username`, `user_description`, `user_location`, `user_followers_count`).
-- Stops cleanly if X redirects to login or shows an anti-bot/CAPTCHA challenge.
-- Includes `tweet_harvest_batch.js` for resilient multi-keyword crawling with checkpointing, retry nudges, and HTTP 429 cooldowns.
+- Intercepts `SearchTimeline` GraphQL responses directly to extract **46 metadata columns**, including 2026 X GraphQL fallbacks (`profile_bio`, `location`, `relationship_counts`, `verification`) so bio, location, and follower/following counts stay populated.
+- **Endless scroll & rate-limit resilience** (in both `tweet_harvest_fixed.js` and `tweet_harvest_batch.js`):
+  - **Progressive HTTP 429 cooldowns** (`90s → 180s → 300s → 600s`) that save progress to CSV, wait until X allows requests again, click Retry if shown, and never count toward stale/idle timeouts.
+  - **Extended stale tolerance** (`40` stale scrolls with scroll-nudges + Retry clicks, `4 min` non-429 idle timeout).
+  - **Automatic `until:YYYY-MM-DD` date-hopping** past X's ~1,000-tweet per-cursor wall (up to 100 hops) until the oldest tweet reaches your `min_date_iso` cutoff or X genuinely returns no older tweets.
+  - **Resume support:** Re-running on an existing output CSV reloads seen tweet IDs and resumes from the oldest collected date.
+- Stops cleanly if X redirects to login or shows an anti-bot/CAPTCHA challenge (saving collected tweets first).
 
 ## Extracted Metadata (46 Columns per Tweet)
 All fields are parsed directly from X's `SearchTimeline` GraphQL payload with zero extra requests:
@@ -26,15 +30,20 @@ npx playwright install chromium
 
 ## Usage
 
-### Single query
+### Single query (supports endless scroll)
+Pass `0` or `all` as `<limit>` to run endless scroll back to `[min_date_iso]` (defaults to `2018-01-01T00:00:00Z`), or pass a positive integer to cap the count:
 ```bash
-node tweet_harvest_fixed.js "<query>" "<out.csv>" <limit> <auth_token> [ct0]
+node tweet_harvest_fixed.js "<query>" "<out.csv>" all <auth_token> [ct0] [min_date_iso]
+```
+Example (endless scroll back to 2025-01-01):
+```bash
+node tweet_harvest_fixed.js '"koperasi desa" lang:id' out_kopdes.csv all <auth_token> <ct0> 2025-01-01T00:00:00Z
 ```
 
-### Batch crawl (checkpointed)
+### Batch crawl (checkpointed + endless scroll)
 Create a `keywords.json` file (`[["slug", "search query"], ...]` — see `keywords.example.json`), then run:
 ```bash
-node tweet_harvest_batch.js <auth_token> <ct0> keywords.json 2024-01-01T00:00:00Z
+node tweet_harvest_batch.js <auth_token> <ct0> keywords.json 2025-01-01T00:00:00Z
 ```
 
 ## Notes

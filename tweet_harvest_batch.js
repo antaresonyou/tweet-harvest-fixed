@@ -28,7 +28,7 @@ const CKPT_FILE = "th_v2_checkpoint.json";
 const OUT_DIR = "tweets-data";
 const MAX_STALE = 40;
 const IDLE_TIMEOUT_MS = 240000; // 4 min non-429 idle timeout
-const MAX_DATE_HOPS = 30;
+const MAX_DATE_HOPS = 100;
 const COOLDOWN_STEPS_SEC = [90, 180, 300, 600];
 
 fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -161,10 +161,11 @@ async function crawlOne(context, slug, baseQuery) {
 
   while (!reachedCutoff && hop < MAX_DATE_HOPS) {
     hop++;
-    const untilPart = oldestDate
+    const baseClean = hop === 1 ? baseQuery : baseQuery.replace(/\s+until:\S+/gi, "").trim();
+    const untilPart = oldestDate && (hop > 1 || !/\buntil:/i.test(baseQuery))
       ? ` until:${new Date(oldestDate.getTime() + 86400000).toISOString().slice(0, 10)}`
       : "";
-    const curQuery = `${baseQuery}${untilPart}`;
+    const curQuery = `${baseClean}${untilPart}`;
     const hopOldestStart = oldestDate ? oldestDate.toISOString().slice(0, 10) : "latest";
     if (hop > 1) {
       console.log(`  [${slug}] Date-hop #${hop}: query="${curQuery}"`);
