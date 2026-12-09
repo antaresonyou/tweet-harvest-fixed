@@ -1,11 +1,13 @@
 /**
- * Resilient batch X web-search harvester v2 (auth_token + ct0, 2018-01-01 cutoff).
+ * Resilient batch X web-search harvester v3 (auth_token + ct0, date-stepping back to MIN_DATE).
  *
- * Harder to time out:
- *  - Up to 18 stale scrolls with scroll-up/down nudges + clicking X's "Retry" button if shown
- *  - 90s idle timeout & automatic 65s cooldown on HTTP 429 rate limits
- *  - Stops cleanly only when oldest tweet < 2018-01-01, true empty bottom, or 18 stale nudges
- *  - Per-keyword CSV saved under tweets-data/th_v2_<slug>.csv + th_v2_checkpoint.json
+ * Key upgrades:
+ *  - Extracts 46 metadata fields (with 2026 X GraphQL fallbacks for bio/location/followers)
+ *  - Extended stale tolerance (up to 40 stale scrolls with nudges + Retry button click)
+ *  - Progressive HTTP 429 rate-limit cooldown (90s -> 180s -> 300s -> 600s) that NEVER
+ *    counts toward stale/idle timeouts and waits until X returns HTTP 200 again
+ *  - Automatic `until:YYYY-MM-DD` date-window stepping past X's ~1,000-tweet per-cursor cap
+ *    until oldest tweet reaches MIN_DATE (incremental CSV save after every date hop)
  */
 const fs = require("fs");
 const path = require("path");
@@ -24,6 +26,11 @@ if (!AUTH_TOKEN || !CT0) {
 const MIN_DATE = new Date(MIN_DATE_STR);
 const CKPT_FILE = "th_v2_checkpoint.json";
 const OUT_DIR = "tweets-data";
+const MAX_STALE = 40;
+const IDLE_TIMEOUT_MS = 240000; // 4 min non-429 idle timeout
+const MAX_DATE_HOPS = 30;
+const COOLDOWN_STEPS_SEC = [90, 180, 300, 600];
+
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
 const KEYWORDS = JSON.parse(fs.readFileSync(KW_FILE, "utf8"));
@@ -46,9 +53,12 @@ function extractTweetsFromGraphQL(json) {
       if (!res) continue;
       if (res.__typename === "TweetWithVisibilityResults" && res.tweet) res = res.tweet;
       const legacy = res?.legacy;
-      const ures = res?.core?.user_results?.result;
-      const uleg = ures?.legacy || {};
-      const ucore = ures?.core || {};
+      const ures = res?.core?.user_results?.result || {};
+      const uleg = ures.legacy || {};
+      const ucore = ures.core || {};
+      const urel = ures.relationship_counts || {};
+      const ubio = ures.profile_bio || {};
+      const uloc = ures.location || {};
       if (!legacy || !legacy.id_str) continue;
       const username = ucore.screen_name || uleg.screen_name || "";
       const entities = legacy?.entities || {};
@@ -89,21 +99,21 @@ function extractTweetsFromGraphQL(json) {
         place_country: place.country_code || "",
         place_bounding_box: place?.bounding_box?.coordinates ? JSON.stringify(place.bounding_box.coordinates) : "",
         geo_coordinates: legacy?.coordinates?.coordinates ? JSON.stringify(legacy.coordinates.coordinates) : "",
-        // Author / Account metadata
-        user_id: ures?.rest_id || legacy.user_id_str || "",
+        // Author / Account metadata (legacy + 2026 schema fallbacks)
+        user_id: ures.rest_id || legacy.user_id_str || "",
         username,
         user_name: ucore.name || uleg.name || "",
-        user_description: uleg.description || "",
-        user_location: uleg.location || "",
+        user_description: uleg.description ?? ubio.description ?? "",
+        user_location: uleg.location ?? uloc.location ?? "",
         user_created_at: ucore.created_at || uleg.created_at || "",
-        user_followers_count: uleg.followers_count ?? "",
-        user_following_count: uleg.friends_count ?? "",
+        user_followers_count: uleg.followers_count ?? urel.followers ?? "",
+        user_following_count: uleg.friends_count ?? urel.following ?? "",
         user_statuses_count: uleg.statuses_count ?? "",
         user_listed_count: uleg.listed_count ?? "",
         user_favourites_count: uleg.favourites_count ?? "",
         user_media_count: uleg.media_count ?? "",
-        user_verified: Boolean(ures?.is_blue_verified || uleg.verified),
-        user_verified_type: uleg.verified_type || (ures?.is_blue_verified ? "Blue" : ""),
+        user_verified: Boolean(ures.is_blue_verified || uleg.verified || ures.verification?.verified),
+        user_verified_type: uleg.verified_type || ures.verification?.verified_type || (ures.is_blue_verified ? "Blue" : ""),
         user_default_profile: uleg.default_profile ?? "",
         user_profile_image_url: ures?.avatar?.image_url || uleg.profile_image_url_https || "",
       });
@@ -112,113 +122,187 @@ function extractTweetsFromGraphQL(json) {
   return out;
 }
 
-async function crawlOne(context, slug, query) {
-  const page = await context.newPage();
+function loadExistingCsv(outCsv) {
   const seen = new Map();
-  let lastBatchTime = Date.now();
-  let searchResponses = 0;
-  let emptyBatches = 0;
-  let rateLimitedAt = 0;
   let oldestDate = null;
-  let reachedCutoff = false;
-
-  page.on("response", async (resp) => {
-    const url = resp.url();
-    if (!url.includes("SearchTimeline")) return;
-    searchResponses++;
-    const status = resp.status();
-    if (status === 429) {
-      rateLimitedAt = Date.now();
-      console.log(`  [${slug}] [429] Rate limited — will cool down 65s`);
-      return;
+  if (!fs.existsSync(outCsv)) return { seen, oldestDate };
+  const parsed = Papa.parse(fs.readFileSync(outCsv, "utf8"), { header: true, skipEmptyLines: true });
+  for (const row of parsed.data) {
+    if (!row.id) continue;
+    seen.set(row.id, row);
+    if (row.created_at) {
+      const dt = new Date(row.created_at);
+      if (!isNaN(dt.getTime()) && (!oldestDate || dt < oldestDate)) oldestDate = dt;
     }
-    if (status !== 200) {
-      console.log(`  [${slug}] [HTTP ${status}]`);
-      return;
-    }
-    try {
-      const js = await resp.json();
-      const batch = extractTweetsFromGraphQL(js);
-      let added = 0;
-      for (const tw of batch) {
-        if (tw.created_at) {
-          const dt = new Date(tw.created_at);
-          if (!isNaN(dt.getTime())) {
-            if (!oldestDate || dt < oldestDate) oldestDate = dt;
-            if (dt < MIN_DATE) reachedCutoff = true;
-          }
-        }
-        if (!seen.has(tw.id)) {
-          tw.th_keyword = slug;
-          seen.set(tw.id, tw);
-          added++;
-        }
-      }
-      if (added > 0) {
-        lastBatchTime = Date.now();
-        emptyBatches = 0;
-      } else if (batch.length === 0) {
-        emptyBatches++;
-      }
-    } catch (_) {}
-  });
-
-  const searchUrl = `https://x.com/search?q=${encodeURIComponent(query)}&src=typed_query&f=live`;
-  await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-  await page.waitForTimeout(5500);
-
-  const curUrl = page.url();
-  if (curUrl.includes("/login") || curUrl.includes("/i/flow/login") || curUrl.includes("mode=login")) {
-    await page.close();
-    throw new Error("AUTH_EXPIRED");
   }
+  return { seen, oldestDate };
+}
 
-  let staleScrolls = 0;
-  let prevSize = seen.size;
-  while (staleScrolls < 18 && !reachedCutoff && emptyBatches < 3) {
-    if (rateLimitedAt && Date.now() - rateLimitedAt < 65000) {
-      await page.waitForTimeout(65000);
-      rateLimitedAt = 0;
-      lastBatchTime = Date.now();
-    }
-    await page.evaluate(() => window.scrollBy(0, 2600));
-    await page.waitForTimeout(3000);
-
-    if (seen.size === prevSize) {
-      staleScrolls++;
-      // Every 3 stale scrolls, nudge up/down and click any Retry button
-      if (staleScrolls % 3 === 0) {
-        await page.evaluate(() => window.scrollBy(0, -1200));
-        await page.waitForTimeout(1500);
-        await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-        try {
-          const retryBtn = page.locator('button:has-text("Retry"), span:has-text("Retry")').first();
-          if (await retryBtn.isVisible({ timeout: 500 })) await retryBtn.click();
-        } catch (_) {}
-        await page.waitForTimeout(2500);
-      }
-    } else {
-      staleScrolls = 0;
-      prevSize = seen.size;
-      if (seen.size % 100 < 20) {
-        const oldStr = oldestDate ? oldestDate.toISOString().slice(0, 10) : "?";
-        console.log(`  [${slug}] progress: ${seen.size} tweets (oldest=${oldStr})`);
-      }
-    }
-
-    if (Date.now() - lastBatchTime > 90000) break;
-  }
-
+function saveCsv(outCsv, seen) {
   const rows = Array.from(seen.values());
-  const outCsv = path.join(OUT_DIR, `th_v2_${slug}.csv`);
   if (rows.length > 0) {
     fs.writeFileSync(outCsv, Papa.unparse(rows, { quotes: true }), "utf8");
   }
+  return rows.length;
+}
+
+async function crawlOne(context, slug, baseQuery) {
+  const outCsv = path.join(OUT_DIR, `th_v2_${slug}.csv`);
+  const { seen, oldestDate: initOldest } = loadExistingCsv(outCsv);
+  let oldestDate = initOldest;
+  let reachedCutoff = Boolean(oldestDate && oldestDate < MIN_DATE);
+
+  if (seen.size > 0) {
+    console.log(`  [${slug}] Resuming from ${seen.size} existing tweets (oldest=${oldestDate ? oldestDate.toISOString().slice(0, 10) : "?"})`);
+  }
+
+  let hop = 0;
+  let lastHopOldestStr = null;
+
+  while (!reachedCutoff && hop < MAX_DATE_HOPS) {
+    hop++;
+    const untilPart = oldestDate
+      ? ` until:${new Date(oldestDate.getTime() + 86400000).toISOString().slice(0, 10)}`
+      : "";
+    const curQuery = `${baseQuery}${untilPart}`;
+    const hopOldestStart = oldestDate ? oldestDate.toISOString().slice(0, 10) : "latest";
+    if (hop > 1) {
+      console.log(`  [${slug}] Date-hop #${hop}: query="${curQuery}"`);
+    }
+
+    const page = await context.newPage();
+    let lastBatchTime = Date.now();
+    let emptyBatches = 0;
+    let rateLimited = false;
+    let consecutive429 = 0;
+    let hopAdded = 0;
+
+    page.on("response", async (resp) => {
+      const url = resp.url();
+      if (!url.includes("SearchTimeline")) return;
+      const status = resp.status();
+      if (status === 429) {
+        rateLimited = true;
+        consecutive429++;
+        return;
+      }
+      if (status !== 200) {
+        console.log(`  [${slug}] [HTTP ${status}]`);
+        return;
+      }
+      consecutive429 = 0;
+      rateLimited = false;
+      try {
+        const js = await resp.json();
+        const batch = extractTweetsFromGraphQL(js);
+        let added = 0;
+        for (const tw of batch) {
+          if (tw.created_at) {
+            const dt = new Date(tw.created_at);
+            if (!isNaN(dt.getTime())) {
+              if (!oldestDate || dt < oldestDate) oldestDate = dt;
+              if (dt < MIN_DATE) reachedCutoff = true;
+            }
+          }
+          if (!seen.has(tw.id)) {
+            tw.th_keyword = slug;
+            seen.set(tw.id, tw);
+            added++;
+            hopAdded++;
+          }
+        }
+        if (added > 0) {
+          lastBatchTime = Date.now();
+          emptyBatches = 0;
+        } else if (batch.length === 0) {
+          emptyBatches++;
+        }
+      } catch (_) {}
+    });
+
+    const searchUrl = `https://x.com/search?q=${encodeURIComponent(curQuery)}&src=typed_query&f=live`;
+    await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
+    await page.waitForTimeout(5500);
+
+    const curUrl = page.url();
+    if (curUrl.includes("/login") || curUrl.includes("/i/flow/login") || curUrl.includes("mode=login")) {
+      await page.close();
+      saveCsv(outCsv, seen);
+      throw new Error("AUTH_EXPIRED");
+    }
+
+    let staleScrolls = 0;
+    let prevSize = seen.size;
+    let lastReported = Math.floor(seen.size / 100);
+
+    while (staleScrolls < MAX_STALE && !reachedCutoff && emptyBatches < 5) {
+      if (rateLimited) {
+        const waitSec = COOLDOWN_STEPS_SEC[Math.min(consecutive429 - 1, COOLDOWN_STEPS_SEC.length - 1)];
+        console.log(`  [${slug}] [429 #${consecutive429}] Rate limited — waiting ${waitSec}s until X allows requests again...`);
+        saveCsv(outCsv, seen);
+        rateLimited = false;
+        await page.waitForTimeout(waitSec * 1000);
+        lastBatchTime = Date.now();
+        staleScrolls = 0;
+        // Click Retry if visible, otherwise scroll-nudge
+        try {
+          const retryBtn = page.locator('button:has-text("Retry"), span:has-text("Retry")').first();
+          if (await retryBtn.isVisible({ timeout: 1000 })) {
+            await retryBtn.click();
+            await page.waitForTimeout(3000);
+          }
+        } catch (_) {}
+        continue;
+      }
+
+      await page.evaluate(() => window.scrollBy(0, 2600));
+      await page.waitForTimeout(3000);
+
+      if (seen.size === prevSize) {
+        staleScrolls++;
+        if (staleScrolls % 3 === 0) {
+          await page.evaluate(() => window.scrollBy(0, -1400));
+          await page.waitForTimeout(1500);
+          await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+          try {
+            const retryBtn = page.locator('button:has-text("Retry"), span:has-text("Retry")').first();
+            if (await retryBtn.isVisible({ timeout: 600 })) await retryBtn.click();
+          } catch (_) {}
+          await page.waitForTimeout(2500);
+        }
+      } else {
+        staleScrolls = 0;
+        prevSize = seen.size;
+        const curBucket = Math.floor(seen.size / 100);
+        if (curBucket > lastReported) {
+          lastReported = curBucket;
+          const oldStr = oldestDate ? oldestDate.toISOString().slice(0, 10) : "?";
+          console.log(`  [${slug}] progress: ${seen.size} tweets (oldest=${oldStr})`);
+        }
+      }
+
+      if (!rateLimited && Date.now() - lastBatchTime > IDLE_TIMEOUT_MS) break;
+    }
+
+    await page.close();
+    saveCsv(outCsv, seen);
+
+    const newOldestStr = oldestDate ? oldestDate.toISOString().slice(0, 10) : null;
+    if (reachedCutoff) break;
+    // Stop hopping if this hop found 0 new tweets and didn't advance the oldest date
+    if (hopAdded === 0 && newOldestStr === lastHopOldestStr) {
+      console.log(`  [${slug}] No older tweets returned before ${newOldestStr || hopOldestStart}; stopping hops.`);
+      break;
+    }
+    lastHopOldestStr = newOldestStr;
+    await new Promise((r) => setTimeout(r, 4000));
+  }
+
+  const totalSaved = saveCsv(outCsv, seen);
   const oldStr = oldestDate ? oldestDate.toISOString().slice(0, 10) : null;
-  const reason = reachedCutoff ? "cutoff_2018" : (emptyBatches >= 3 ? "empty_bottom" : "stale_exhausted");
-  console.log(`[DONE] ${slug.padEnd(26)} | saved=${rows.length} | oldest=${oldStr} | stop=${reason}`);
-  await page.close();
-  return { done: true, saved: rows.length, oldest: oldStr, stop: reason, file: rows.length ? outCsv : null };
+  const reason = reachedCutoff ? `cutoff_${MIN_DATE.toISOString().slice(0, 10)}` : "exhausted";
+  console.log(`[DONE] ${slug.padEnd(26)} | saved=${totalSaved} | oldest=${oldStr} | stop=${reason}`);
+  return { saved: totalSaved, oldest: oldStr, stop: reason };
 }
 
 (async () => {
@@ -233,23 +317,26 @@ async function crawlOne(context, slug, query) {
     { name: "ct0", value: CT0, domain: ".x.com", path: "/", httpOnly: false, secure: true, sameSite: "Lax" },
   ]);
 
+  let grandTotal = 0;
   for (const [slug, query] of KEYWORDS) {
-    if (ckpt[slug]?.done) {
-      console.log(`[SKIP] ${slug} already done (saved=${ckpt[slug].saved}, oldest=${ckpt[slug].oldest})`);
+    if (ckpt[slug] && ckpt[slug].done) {
+      console.log(`[SKIP] ${slug} (already done: ${ckpt[slug].saved} tweets, oldest=${ckpt[slug].oldest})`);
+      grandTotal += ckpt[slug].saved || 0;
       continue;
     }
     console.log(`\n=== Crawling ${slug} (${query}) ===`);
     try {
       const res = await crawlOne(context, slug, query);
-      ckpt[slug] = res;
+      ckpt[slug] = { ...res, done: true, ts: new Date().toISOString() };
       saveCkpt(ckpt);
-    } catch (e) {
-      console.error(`[ERR] ${slug}: ${e.message}`);
-      if (e.message === "AUTH_EXPIRED") break;
+      grandTotal += res.saved;
+    } catch (err) {
+      console.error(`[ERROR] ${slug}: ${err.message}`);
+      if (err.message === "AUTH_EXPIRED") break;
     }
     await new Promise((r) => setTimeout(r, 4000));
   }
 
   await browser.close();
-  console.log("\n=== BATCH v2 COMPLETE ===");
+  console.log(`\nALL DONE! Total tweets across completed keywords: ${grandTotal}`);
 })();
