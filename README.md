@@ -37,7 +37,7 @@ node tweet_harvest_fixed.js "<query>" "<out.csv>" all <auth_token> [ct0] [min_da
 ```
 Example (endless scroll back to 2025-01-01):
 ```bash
-node tweet_harvest_fixed.js '"koperasi desa" lang:id' out_kopdes.csv all <auth_token> <ct0> 2025-01-01T00:00:00Z
+node tweet_harvest_fixed.js '"koperasi desa"' out_kopdes.csv all <auth_token> <ct0> 2025-01-01T00:00:00Z
 ```
 
 ### Batch crawl (checkpointed + endless scroll)
