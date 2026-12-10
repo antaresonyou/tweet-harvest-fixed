@@ -1,19 +1,28 @@
 /**
- * Resilient single-query X web-search harvester v3 (endless scroll + 429 cooldown + date-stepping).
+ * Resilient single-query X web-search harvester v4
+ * (Latest/f=live endless scroll + adaptive until_time hopping + progressive 429 cooldown).
  *
  * Key upgrades over tweet-harvest@2.6.1:
  *  - Sets auth_token (and optional ct0) cookies directly on `.x.com`
  *  - Navigates directly to `https://x.com/search?q=...&src=typed_query&f=live` (skips broken `/search-advanced` modal)
  *  - Intercepts `SearchTimeline` GraphQL JSON directly and extracts 46 metadata fields
- *    (including 2026 X GraphQL fallbacks for bio/location/followers)
- *  - Endless scroll (`limit = 0` or `all`): extended stale tolerance (40 scrolls + Retry click),
- *    progressive HTTP 429 cooldowns (90s -> 180s -> 300s -> 600s) that never count toward timeouts,
- *    and automatic `until:YYYY-MM-DD` date-hopping past X's ~1,000-tweet per-cursor wall
+ *    (including 2026 X GraphQL fallbacks for bio/location/followers) and skips promoted ads
+ *  - Anti-thinning adaptive `until_time:<unix_sec>` hopping:
+ *      * Caps each scroll session at HOP_TWEET_CAP (default 800) new tweets—well before X's
+ *        ~1,800–2,000-tweet f=live cursor thinning zone—then opens a fresh search page at
+ *        `until_time:<oldestEpoch + 60>` (second-level precision, handles 1,000+ tweets/hour)
+ *      * Falls back to `max_id:<oldestId - 1>` if >800 tweets occur inside the same 60 seconds
+ *      * Unlimited hops until `min_date_iso`, `<limit>`, or true search exhaustion
+ *  - Progressive HTTP 429 cooldowns (90s -> 180s -> 300s -> 600s) that save CSV progress,
+ *    click Retry, and never count toward stale/idle timeouts
  *  - Resumes cleanly from existing output CSV and saves incrementally on cooldowns and hops
  *  - Stops cleanly if X redirects to login or shows an anti-bot/CAPTCHA challenge.
  *
  * Usage:
  *   node tweet_harvest_fixed.js "<query>" "<out.csv>" <limit|0|all> <auth_token> [ct0] [min_date_iso]
+ *
+ * Optional env vars:
+ *   HOP_TWEET_CAP=800   (tweets per scroll page before opening a fresh until_time hop)
  */
 const fs = require("fs");
 const path = require("path");
@@ -45,9 +54,10 @@ const isEndless =
   LIMIT_STR === "0" || /^(all|inf|infinity|endless)$/i.test(LIMIT_STR);
 const LIMIT = isEndless ? Infinity : parseInt(LIMIT_STR, 10) || Infinity;
 const MIN_DATE = new Date(MIN_DATE_STR);
+const HOP_TWEET_CAP = Math.max(100, parseInt(process.env.HOP_TWEET_CAP || "800", 10) || 800);
+const OVERLAP_SEC = 60;
 const MAX_STALE = 40;
 const IDLE_TIMEOUT_MS = 240000; // 4 min non-429 idle timeout
-const MAX_DATE_HOPS = 100;
 const COOLDOWN_STEPS_SEC = [90, 180, 300, 600];
 
 function extractTweetsFromGraphQL(json) {
@@ -58,6 +68,7 @@ function extractTweetsFromGraphQL(json) {
   for (const ins of instructions) {
     const entries = ins.entries || (ins.entry ? [ins.entry] : []);
     for (const entry of entries) {
+      if (entry?.entryId && String(entry.entryId).startsWith("promoted-")) continue;
       let res = entry?.content?.itemContent?.tweet_results?.result;
       if (!res) continue;
       if (res.__typename === "TweetWithVisibilityResults" && res.tweet)
@@ -157,7 +168,8 @@ function extractTweetsFromGraphQL(json) {
 function loadExistingCsv(outCsv) {
   const seen = new Map();
   let oldestDate = null;
-  if (!fs.existsSync(outCsv)) return { seen, oldestDate };
+  let oldestId = null;
+  if (!fs.existsSync(outCsv)) return { seen, oldestDate, oldestId };
   const parsed = Papa.parse(fs.readFileSync(outCsv, "utf8"), {
     header: true,
     skipEmptyLines: true,
@@ -167,11 +179,13 @@ function loadExistingCsv(outCsv) {
     seen.set(row.id, row);
     if (row.created_at) {
       const dt = new Date(row.created_at);
-      if (!isNaN(dt.getTime()) && (!oldestDate || dt < oldestDate))
+      if (!isNaN(dt.getTime()) && (!oldestDate || dt < oldestDate)) {
         oldestDate = dt;
+        oldestId = row.id;
+      }
     }
   }
-  return { seen, oldestDate };
+  return { seen, oldestDate, oldestId };
 }
 
 function saveCsv(outCsv, seen) {
@@ -181,6 +195,33 @@ function saveCsv(outCsv, seen) {
     fs.writeFileSync(outCsv, Papa.unparse(rows, { quotes: true }), "utf8");
   }
   return rows.length;
+}
+
+function buildHopQuery(baseQuery, hop, oldestDate, oldestId, prevUntilEpoch) {
+  if (hop === 1 && !oldestDate) return { curQuery: baseQuery, untilEpoch: null };
+  const cleaned = baseQuery
+    .replace(/\s+(?:until|until_time|max_id):\S+/gi, "")
+    .trim();
+  if (!oldestDate) return { curQuery: cleaned, untilEpoch: null };
+
+  const oldestEpoch = Math.floor(oldestDate.getTime() / 1000);
+  const candidateUntil = oldestEpoch + OVERLAP_SEC;
+
+  // Mega-viral burst (>HOP_TWEET_CAP tweets inside OVERLAP_SEC): step by exact tweet ID
+  if (prevUntilEpoch !== null && candidateUntil >= prevUntilEpoch && oldestId) {
+    try {
+      const prevId = (BigInt(oldestId) - 1n).toString();
+      return { curQuery: `${cleaned} max_id:${prevId}`, untilEpoch: oldestEpoch };
+    } catch (_) {
+      const tightUntil = Math.max(0, oldestEpoch - 1);
+      return { curQuery: `${cleaned} until_time:${tightUntil}`, untilEpoch: tightUntil };
+    }
+  }
+
+  return {
+    curQuery: `${cleaned} until_time:${candidateUntil}`,
+    untilEpoch: candidateUntil,
+  };
 }
 
 (async () => {
@@ -214,37 +255,35 @@ function saveCsv(outCsv, seen) {
   }
   await context.addCookies(cookies);
 
-  const { seen, oldestDate: initOldest } = loadExistingCsv(OUT_CSV);
+  const { seen, oldestDate: initOldest, oldestId: initOldestId } = loadExistingCsv(OUT_CSV);
   let oldestDate = initOldest;
+  let oldestId = initOldestId;
   let reachedCutoff = Boolean(oldestDate && oldestDate < MIN_DATE);
 
   if (seen.size > 0) {
     console.log(
       `Resuming from ${seen.size} existing tweets in ${OUT_CSV} (oldest=${
-        oldestDate ? oldestDate.toISOString().slice(0, 10) : "?"
+        oldestDate ? oldestDate.toISOString() : "?"
       })`
     );
   }
 
   let hop = 0;
-  let lastHopOldestStr = null;
+  let prevUntilEpoch = null;
+  let zeroHopStreak = 0;
 
-  while (seen.size < LIMIT && !reachedCutoff && hop < MAX_DATE_HOPS) {
+  while (seen.size < LIMIT && !reachedCutoff) {
     hop++;
-    const baseClean =
-      hop === 1 ? QUERY : QUERY.replace(/\s+until:\S+/gi, "").trim();
-    const untilPart =
-      oldestDate && (hop > 1 || !/\buntil:/i.test(QUERY))
-        ? ` until:${new Date(oldestDate.getTime() + 86400000)
-            .toISOString()
-            .slice(0, 10)}`
-        : "";
-    const curQuery = `${baseClean}${untilPart}`;
-    const hopOldestStart = oldestDate
-      ? oldestDate.toISOString().slice(0, 10)
-      : "latest";
+    const { curQuery, untilEpoch } = buildHopQuery(
+      QUERY,
+      hop,
+      oldestDate,
+      oldestId,
+      prevUntilEpoch
+    );
+    const hopOldestStart = oldestDate ? oldestDate.toISOString() : "latest";
     if (hop > 1) {
-      console.log(`Date-hop #${hop}: query="${curQuery}"`);
+      console.log(`Hop #${hop} (cap=${HOP_TWEET_CAP}): query="${curQuery}"`);
     }
 
     const page = await context.newPage();
@@ -279,7 +318,10 @@ function saveCsv(outCsv, seen) {
           if (tw.created_at) {
             const dt = new Date(tw.created_at);
             if (!isNaN(dt.getTime())) {
-              if (!oldestDate || dt < oldestDate) oldestDate = dt;
+              if (!oldestDate || dt < oldestDate) {
+                oldestDate = dt;
+                oldestId = tw.id;
+              }
               if (dt < MIN_DATE) reachedCutoff = true;
             }
           }
@@ -289,12 +331,12 @@ function saveCsv(outCsv, seen) {
             hopAdded++;
           }
         }
-        const oldStr = oldestDate ? oldestDate.toISOString().slice(0, 10) : "?";
+        const oldStr = oldestDate ? oldestDate.toISOString().slice(0, 19) : "?";
         if (added > 0) {
           lastBatchTime = Date.now();
           emptyBatches = 0;
           console.log(
-            `  [SearchTimeline #${searchResponses}] +${added} tweets (total=${seen.size}, oldest=${oldStr})`
+            `  [SearchTimeline #${searchResponses}] +${added} (hop=${hopAdded}/${HOP_TWEET_CAP}, total=${seen.size}, oldest=${oldStr})`
           );
         } else if (batch.length === 0) {
           emptyBatches++;
@@ -345,6 +387,7 @@ function saveCsv(outCsv, seen) {
 
     while (
       seen.size < LIMIT &&
+      hopAdded < HOP_TWEET_CAP &&
       staleScrolls < MAX_STALE &&
       !reachedCutoff &&
       emptyBatches < 5
@@ -405,24 +448,24 @@ function saveCsv(outCsv, seen) {
     await page.close();
     saveCsv(OUT_CSV, seen);
 
-    const newOldestStr = oldestDate
-      ? oldestDate.toISOString().slice(0, 10)
-      : null;
+    prevUntilEpoch = untilEpoch;
     if (seen.size >= LIMIT || reachedCutoff) break;
-    if (hopAdded === 0 && newOldestStr === lastHopOldestStr) {
-      console.log(
-        `No older tweets returned before ${
-          newOldestStr || hopOldestStart
-        }; stopping hops.`
-      );
-      break;
+    if (hopAdded === 0) {
+      zeroHopStreak++;
+      if (zeroHopStreak >= 2) {
+        console.log(
+          `No older tweets returned before ${hopOldestStart}; stopping hops.`
+        );
+        break;
+      }
+    } else {
+      zeroHopStreak = 0;
     }
-    lastHopOldestStr = newOldestStr;
     await new Promise((r) => setTimeout(r, 4000));
   }
 
   const totalSaved = saveCsv(OUT_CSV, seen);
-  const oldStr = oldestDate ? oldestDate.toISOString().slice(0, 10) : null;
+  const oldStr = oldestDate ? oldestDate.toISOString() : null;
   const reason = reachedCutoff
     ? `cutoff_${MIN_DATE.toISOString().slice(0, 10)}`
     : seen.size >= LIMIT

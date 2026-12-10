@@ -1,16 +1,17 @@
 # tweet-harvest-fixed
 
-Lightweight Playwright-based replacement for the broken `/search-advanced` flow in `tweet-harvest@2.6.1`, with resilient endless scrolling, automatic HTTP 429 cooldowns, and `until:YYYY-MM-DD` date-hopping.
+Lightweight Playwright-based replacement for the broken `/search-advanced` flow in `tweet-harvest@2.6.1`, with anti-thinning endless scrolling (`f=live` / Latest), second-level `until_time:` hopping, and progressive HTTP 429 cooldowns.
 
 ## What This Fixes
 - Sets `auth_token` (and optional `ct0`) cookies directly on `.x.com`.
-- Navigates straight to `https://x.com/search?q=...&src=typed_query&f=live` (skipping the broken `/search-advanced` modal).
-- Intercepts `SearchTimeline` GraphQL responses directly to extract **46 metadata columns**, including 2026 X GraphQL fallbacks (`profile_bio`, `location`, `relationship_counts`, `verification`) so bio, location, and follower/following counts stay populated.
-- **Endless scroll & rate-limit resilience** (in both `tweet_harvest_fixed.js` and `tweet_harvest_batch.js`):
+- Navigates straight to `https://x.com/search?q=...&src=typed_query&f=live` (**Latest**, skipping the broken `/search-advanced` modal).
+- Intercepts `SearchTimeline` GraphQL responses directly to extract **46 metadata columns**, including 2026 X GraphQL fallbacks (`profile_bio`, `location`, `relationship_counts`, `verification`), while skipping promoted ads.
+- **Anti-thinning adaptive endless scroll** (in both `tweet_harvest_fixed.js` and `tweet_harvest_batch.js`):
+  - **Proactive hop cap (`HOP_TWEET_CAP = 800`, configurable via env):** X's `f=live` cursor silently starts thinning/skipping days after ~1,800–2,000 tweets in a single scroll session. Stopping each hop at `800` new tweets and opening a fresh search page prevents X's tail-thinning gaps.
+  - **Second-level `until_time:<unix_sec>` stepping (with `max_id:` fallback):** Instead of coarse day-level `until:YYYY-MM-DD`, each hop resumes at `until_time:<oldestEpoch + 60>` (60s overlap). Viral spikes with 1,000+ tweets/hour automatically step minute-by-minute (and fall back to `max_id:<oldestId - 1>` if >800 tweets land inside 60 seconds), while quiet periods still pass in a single hop.
   - **Progressive HTTP 429 cooldowns** (`90s → 180s → 300s → 600s`) that save progress to CSV, wait until X allows requests again, click Retry if shown, and never count toward stale/idle timeouts.
-  - **Extended stale tolerance** (`40` stale scrolls with scroll-nudges + Retry clicks, `4 min` non-429 idle timeout).
-  - **Automatic `until:YYYY-MM-DD` date-hopping** past X's ~1,000-tweet per-cursor wall (up to 100 hops) until the oldest tweet reaches your `min_date_iso` cutoff or X genuinely returns no older tweets.
-  - **Resume support:** Re-running on an existing output CSV reloads seen tweet IDs and resumes from the oldest collected date.
+  - **Extended stale tolerance** (`40` stale scrolls with scroll-nudges + Retry clicks, `4 min` non-429 idle timeout) and unlimited hops until `min_date_iso`, `<limit>`, or true exhaustion.
+  - **Resume support:** Re-running on an existing output CSV reloads seen tweet IDs and resumes from the oldest collected timestamp.
 - Stops cleanly if X redirects to login or shows an anti-bot/CAPTCHA challenge (saving collected tweets first).
 
 ## Extracted Metadata (46 Columns per Tweet)
@@ -35,9 +36,9 @@ Pass `0` or `all` as `<limit>` to run endless scroll back to `[min_date_iso]` (d
 ```bash
 node tweet_harvest_fixed.js "<query>" "<out.csv>" all <auth_token> [ct0] [min_date_iso]
 ```
-Example (endless scroll back to 2025-01-01):
+Example (endless scroll back to 2025-01-01, optional custom hop cap):
 ```bash
-node tweet_harvest_fixed.js '"koperasi desa"' out_kopdes.csv all <auth_token> <ct0> 2025-01-01T00:00:00Z
+HOP_TWEET_CAP=800 node tweet_harvest_fixed.js '"koperasi desa"' out_kopdes.csv all <auth_token> <ct0> 2025-01-01T00:00:00Z
 ```
 
 ### Batch crawl (checkpointed + endless scroll)
